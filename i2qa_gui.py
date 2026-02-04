@@ -9,7 +9,7 @@ Features:
 - Real-time metrics calculation
 - Interactive dashboards
 - Export reports (PDF/PNG/JSON)
-- Batch processing
+- Batch processing with fuzzy matching
 - Dark industrial theme
 """
 
@@ -18,6 +18,7 @@ import os
 import json
 import numpy as np
 import cv2
+import csv
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any, Tuple
@@ -34,7 +35,8 @@ from PyQt6.QtWidgets import (
     QMessageBox, QGraphicsView, QGraphicsScene, QGraphicsPixmapItem,
     QGraphicsRectItem, QGraphicsLineItem, QInputDialog, QDialog,
     QDialogButtonBox, QTableWidget, QTableWidgetItem, QHeaderView,
-    QAbstractItemView, QSizePolicy, QScrollArea, QFrame, QLCDNumber
+    QAbstractItemView, QSizePolicy, QScrollArea, QFrame, QLCDNumber,
+    QListWidget, QListWidgetItem
 )
 from PyQt6.QtCore import (
     Qt, QThread, pyqtSignal, QTimer, QRectF, QPointF, QSize,
@@ -53,7 +55,7 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
 
-# Analysis backend (from previous code)
+# Analysis backend
 from scipy import ndimage
 from scipy.fft import fft2, fftshift
 
@@ -83,16 +85,13 @@ class ImageAnalysisEngine:
         return results
 
     def _analyze_noise(self, gray: np.ndarray) -> Dict:
-        # Gaussian noise estimate
         median = ndimage.median_filter(gray.astype(np.float64), size=3)
         mad = np.median(np.abs(gray - median))
         gaussian_noise = float(mad * 1.4826)
 
-        # Wavelet estimate
         laplacian = cv2.Laplacian(gray, cv2.CV_64F)
         wavelet_noise = float(np.median(np.abs(laplacian)) / 0.6745)
 
-        # SNR
         local_mean = cv2.blur(gray.astype(np.float64), (5, 5))
         local_var = cv2.blur(gray.astype(np.float64)**2, (5, 5)) - local_mean**2
         signal_power = np.var(local_mean)
@@ -106,15 +105,12 @@ class ImageAnalysisEngine:
         }
 
     def _analyze_sharpness(self, gray: np.ndarray) -> Dict:
-        # Laplacian variance
         lap_var = float(np.var(cv2.Laplacian(gray, cv2.CV_64F)))
 
-        # Tenengrad
         sobelx = cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3)
         sobely = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
         tenengrad = float(np.mean(sobelx**2 + sobely**2))
 
-        # Brenner
         brenner = float(np.mean((gray[:, 2:] - gray[:, :-2])**2) + 
                        np.mean((gray[2:, :] - gray[:-2, :])**2))
 
@@ -141,7 +137,6 @@ class ImageAnalysisEngine:
         }
 
     def _analyze_texture(self, gray: np.ndarray) -> Dict:
-        # Simplified GLCM
         gray_q = (gray / 8).astype(np.uint8)
         h, w = gray_q.shape
         glcm = np.zeros((32, 32), dtype=np.float64)
@@ -214,8 +209,6 @@ class ImageAnalysisEngine:
 
 
 class ZoomableGraphicsView(QGraphicsView):
-    """Custom Graphics View with zoom and pan capabilities"""
-
     zoomChanged = pyqtSignal(float)
     panChanged = pyqtSignal(QPointF)
 
@@ -246,7 +239,6 @@ class ZoomableGraphicsView(QGraphicsView):
         """)
 
     def set_image(self, image: np.ndarray):
-        """Set numpy array as image"""
         if len(image.shape) == 3:
             h, w, ch = image.shape
             bytes_per_line = ch * w
@@ -263,7 +255,6 @@ class ZoomableGraphicsView(QGraphicsView):
         self.zoomChanged.emit(self.current_zoom)
 
     def wheelEvent(self, event: QWheelEvent):
-        """Zoom with mouse wheel"""
         zoom_factor = 1.15
         if event.angleDelta().y() < 0:
             zoom_factor = 1.0 / zoom_factor
@@ -699,7 +690,6 @@ class DashboardWidget(QWidget):
 
 
 class AnalysisThread(QThread):
-    """Background thread for image analysis"""
     finished = pyqtSignal(dict)
     progress = pyqtSignal(int)
 
@@ -717,18 +707,21 @@ class AnalysisThread(QThread):
 
 
 class IQAApplication(QMainWindow):
-    """Main Application Window"""
-
     def __init__(self):
         super().__init__()
-        self._is_updating_zoom = False  # Flag ngăn recursion
+        self._is_updating_zoom = False
         self.setWindowTitle("I2QA - Industrial Image Quality Analyzer")
         self.setMinimumSize(1400, 900)
 
-        self.before_image: Optional[np.ndarray] = None
-        self.after_image: Optional[np.ndarray] = None
-        self.before_results: Optional[Dict] = None
-        self.after_results: Optional[Dict] = None
+        self.before_list = []
+        self.after_list = []
+        self.pairs = []
+        self.current_pair_idx = -1
+
+        self.before_image = None
+        self.after_image = None
+        self.before_results = None
+        self.after_results = None
         self.current_image_type = 'generic'
 
         self.setup_ui()
@@ -737,29 +730,168 @@ class IQAApplication(QMainWindow):
         self.setup_statusbar()
         self.apply_theme()
 
-        # Load test images if available
-        self.load_test_images()
-
     def setup_ui(self):
-        # Central widget
         central = QWidget()
         self.setCentralWidget(central)
         layout = QHBoxLayout(central)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # Main splitter
         main_splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        # Left: Metrics Panel
         self.metrics_panel = MetricsPanel()
         self.metrics_panel.setFixedWidth(300)
         main_splitter.addWidget(self.metrics_panel)
 
-        # Center: Image Viewers
         center_widget = QWidget()
         center_layout = QVBoxLayout(center_widget)
         center_layout.setContentsMargins(5, 5, 5, 5)
+
+        # === TOP CONTROL BAR ===
+        control_layout = QHBoxLayout()
+        control_layout.setSpacing(5)  # Giảm khoảng cách giữa các cột
+
+        # Before column - gọn hơn
+        before_col = QVBoxLayout()
+        before_col.setSpacing(2)  # Giảm spacing
+        before_header = QHBoxLayout()
+        before_header.addWidget(QLabel("📁 BEFORE"))
+        before_header.addStretch()
+        before_col.addLayout(before_header)
+
+        self.load_before_btn = QPushButton("Load")
+        self.load_before_btn.setMaximumWidth(80)  # Giới hạn width nút
+        self.load_before_btn.clicked.connect(self.load_before_folder)
+        before_col.addWidget(self.load_before_btn)
+
+        self.before_list_widget = QListWidget()
+        self.before_list_widget.setMaximumHeight(60)  # Giảm từ 80 xuống 60
+        self.before_list_widget.setStyleSheet("""
+            QListWidget { 
+                background-color: #16213e; 
+                color: white; 
+                border: 1px solid #0f3460;
+                font-size: 10px;
+            }
+        """)
+        before_col.addWidget(self.before_list_widget)
+        control_layout.addLayout(before_col, 1)
+
+        # After column - tương tự
+        after_col = QVBoxLayout()
+        after_col.setSpacing(2)
+        after_header = QHBoxLayout()
+        after_header.addWidget(QLabel("📁 AFTER"))
+        after_header.addStretch()
+        after_col.addLayout(after_header)
+
+        self.load_after_btn = QPushButton("Load")
+        self.load_after_btn.setMaximumWidth(80)
+        self.load_after_btn.clicked.connect(self.load_after_folder)
+        after_col.addWidget(self.load_after_btn)
+
+        self.after_list_widget = QListWidget()
+        self.after_list_widget.setMaximumHeight(60)
+        self.after_list_widget.setStyleSheet("""
+            QListWidget { 
+                background-color: #16213e; 
+                color: white; 
+                border: 1px solid #0f3460;
+                font-size: 10px;
+            }
+        """)
+        after_col.addWidget(self.after_list_widget)
+        control_layout.addLayout(after_col, 1)
+
+        # Pairs column
+        pairs_col = QVBoxLayout()
+        pairs_col.setSpacing(2)
+        pairs_header = QHBoxLayout()
+        pairs_header.addWidget(QLabel("🔗 PAIRS"))
+        pairs_header.addStretch()
+        pairs_col.addLayout(pairs_header)
+
+        self.analyze_all_btn = QPushButton("🔍 Analyze")
+        self.analyze_all_btn.setMaximumWidth(80)
+        self.analyze_all_btn.clicked.connect(self.analyze_all_pairs)
+        self.analyze_all_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #0f3460;
+                color: #00ff88;
+                font-weight: bold;
+                font-size: 10px;
+                padding: 3px;
+            }
+        """)
+        pairs_col.addWidget(self.analyze_all_btn)
+
+        self.pairs_list_widget = QListWidget()
+        self.pairs_list_widget.setMaximumHeight(60)
+        self.pairs_list_widget.itemClicked.connect(self.on_pair_selected)
+        self.pairs_list_widget.setStyleSheet("""
+            QListWidget { 
+                background-color: #16213e; 
+                color: white; 
+                border: 1px solid #0f3460;
+                font-size: 10px;
+            }
+            QListWidget::item:selected {
+                background-color: #0f3460;
+                color: #00d4ff;
+            }
+        """)
+        pairs_col.addWidget(self.pairs_list_widget)
+        control_layout.addLayout(pairs_col, 1)
+
+        # Navigation column - thêm vào sau pairs_col
+        nav_col = QVBoxLayout()
+        nav_col.setSpacing(2)
+        nav_header = QHBoxLayout()
+        nav_header.addWidget(QLabel("🔄 NAV"))
+        nav_header.addStretch()
+        nav_col.addLayout(nav_header)
+
+        nav_buttons = QHBoxLayout()
+        self.prev_btn = QPushButton("◀ Prev")
+        self.next_btn = QPushButton("Next ▶")
+        self.prev_btn.setMaximumWidth(60)
+        self.next_btn.setMaximumWidth(60)
+        self.prev_btn.clicked.connect(self.show_prev_pair)
+        self.next_btn.clicked.connect(self.show_next_pair)
+        self.prev_btn.setEnabled(False)
+        self.next_btn.setEnabled(False)
+        nav_buttons.addWidget(self.prev_btn)
+        nav_buttons.addWidget(self.next_btn)
+        nav_col.addLayout(nav_buttons)
+
+        # Label hiển thị "1/23"
+        self.nav_label = QLabel("0/0")
+        self.nav_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        nav_col.addWidget(self.nav_label)
+
+        control_layout.addLayout(nav_col, 0)  # stretch factor 0, không co giãn
+
+        center_layout.addLayout(control_layout)
+
+        # Type selector - một dòng duy nhất, gọn
+        type_layout = QHBoxLayout()
+        type_layout.addWidget(QLabel("Type:"))
+        self.type_combo = QComboBox()
+        self.type_combo.addItems(['Generic', 'PCB X-Ray', 'Cylinder Battery'])
+        self.type_combo.currentTextChanged.connect(self.on_type_changed)
+        type_layout.addWidget(self.type_combo)
+        type_layout.addStretch()
+        center_layout.addLayout(type_layout)
+
+        # Image type selector (nhỏ gọn)
+        type_layout = QHBoxLayout()
+        type_layout.addWidget(QLabel("Type:"))
+        self.type_combo = QComboBox()
+        self.type_combo.addItems(['Generic', 'PCB X-Ray', 'Cylinder Battery'])
+        self.type_combo.currentTextChanged.connect(self.on_type_changed)
+        type_layout.addWidget(self.type_combo)
+        type_layout.addStretch()
+        center_layout.addLayout(type_layout)
 
         # Image type selector
         type_layout = QHBoxLayout()
@@ -781,16 +913,12 @@ class IQAApplication(QMainWindow):
 
         before_header = QHBoxLayout()
         before_header.addWidget(QLabel("📷 INPUT (Before)"))
-        self.load_before_btn = QPushButton("Load Image")
-        self.load_before_btn.clicked.connect(lambda: self.load_image('before'))
-        before_header.addWidget(self.load_before_btn)
         before_layout.addLayout(before_header)
 
         self.before_view = ZoomableGraphicsView()
         self.before_view.zoomChanged.connect(self.on_before_zoom_changed)
         before_layout.addWidget(self.before_view)
 
-        # Before zoom controls
         before_zoom = QHBoxLayout()
         self.before_zoom_slider = QSlider(Qt.Orientation.Horizontal)
         self.before_zoom_slider.setRange(10, 800)
@@ -811,20 +939,12 @@ class IQAApplication(QMainWindow):
 
         after_header = QHBoxLayout()
         after_header.addWidget(QLabel("✨ OUTPUT (After)"))
-        self.load_after_btn = QPushButton("Load Image")
-        self.load_after_btn.clicked.connect(lambda: self.load_image('after'))
-        after_header.addWidget(self.load_after_btn)
-        self.analyze_btn = QPushButton("🔍 Analyze")
-        self.analyze_btn.setStyleSheet("background-color: #0f3460; color: #00d4ff;")
-        self.analyze_btn.clicked.connect(self.run_analysis)
-        after_header.addWidget(self.analyze_btn)
         after_layout.addLayout(after_header)
 
         self.after_view = ZoomableGraphicsView()
         self.after_view.zoomChanged.connect(self.on_after_zoom_changed)
         after_layout.addWidget(self.after_view)
 
-        # After zoom controls
         after_zoom = QHBoxLayout()
         self.after_zoom_slider = QSlider(Qt.Orientation.Horizontal)
         self.after_zoom_slider.setRange(10, 800)
@@ -837,37 +957,58 @@ class IQAApplication(QMainWindow):
         after_layout.addLayout(after_zoom)
 
         viewer_splitter.addWidget(after_container)
-        viewer_splitter.setSizes([500, 500])
+        viewer_splitter.setSizes([600, 600])
 
-        center_layout.addWidget(viewer_splitter)
+        center_layout.addWidget(viewer_splitter, 1)
         main_splitter.addWidget(center_widget)
 
-        # Right: Dashboard
         self.dashboard = DashboardWidget()
         self.dashboard.export_btn.clicked.connect(self.export_dashboard)
         main_splitter.addWidget(self.dashboard)
 
-        main_splitter.setSizes([300, 800, 300])
+        main_splitter.setSizes([200, 1200, 200])
         layout.addWidget(main_splitter)
 
-        # Connect sync checkbox if added
         self.sync_zoom = True
+
+    def show_next_pair(self):
+        """Chuyển đến pair tiếp theo"""
+        if not self.pairs or self.current_pair_idx < 0:
+            return
+        
+        next_idx = self.current_pair_idx + 1
+        if next_idx >= len(self.pairs):
+            next_idx = 0  # Loop về đầu
+        
+        self.pairs_list_widget.setCurrentRow(next_idx)
+        self.on_pair_selected(self.pairs_list_widget.item(next_idx))
+
+    def show_prev_pair(self):
+        """Chuyển đến pair trước đó"""
+        if not self.pairs or self.current_pair_idx < 0:
+            return
+        
+        prev_idx = self.current_pair_idx - 1
+        if prev_idx < 0:
+            prev_idx = len(self.pairs) - 1  # Loop về cuối
+        
+        self.pairs_list_widget.setCurrentRow(prev_idx)
+        self.on_pair_selected(self.pairs_list_widget.item(prev_idx))
 
     def setup_menu(self):
         menubar = self.menuBar()
         menubar.setStyleSheet("background-color: #16213e; color: white;")
 
-        # File menu
         file_menu = menubar.addMenu("File")
 
-        load_before = QAction("Load Before Image", self)
+        load_before = QAction("Load Before Folder", self)
         load_before.setShortcut(QKeySequence("Ctrl+O"))
-        load_before.triggered.connect(lambda: self.load_image('before'))
+        load_before.triggered.connect(self.load_before_folder)
         file_menu.addAction(load_before)
 
-        load_after = QAction("Load After Image", self)
+        load_after = QAction("Load After Folder", self)
         load_after.setShortcut(QKeySequence("Ctrl+Shift+O"))
-        load_after.triggered.connect(lambda: self.load_image('after'))
+        load_after.triggered.connect(self.load_after_folder)
         file_menu.addAction(load_after)
 
         file_menu.addSeparator()
@@ -884,7 +1025,6 @@ class IQAApplication(QMainWindow):
         exit_action.triggered.connect(self.close)
         file_menu.addAction(exit_action)
 
-        # View menu
         view_menu = menubar.addMenu("View")
 
         sync_action = QAction("Synchronize Zoom", self, checkable=True)
@@ -897,17 +1037,12 @@ class IQAApplication(QMainWindow):
         fit_action.triggered.connect(self.fit_both)
         view_menu.addAction(fit_action)
 
-        # Analysis menu
         analysis_menu = menubar.addMenu("Analysis")
 
-        run_action = QAction("Run Analysis", self)
+        run_action = QAction("Analyze All Pairs", self)
         run_action.setShortcut(QKeySequence("F5"))
-        run_action.triggered.connect(self.run_analysis)
+        run_action.triggered.connect(self.analyze_all_pairs)
         analysis_menu.addAction(run_action)
-
-        batch_action = QAction("Batch Processing...", self)
-        batch_action.triggered.connect(self.batch_process)
-        analysis_menu.addAction(batch_action)
 
     def setup_toolbar(self):
         toolbar = QToolBar()
@@ -929,18 +1064,19 @@ class IQAApplication(QMainWindow):
         """)
         self.addToolBar(toolbar)
 
-        toolbar.addAction("📂 Open Before", lambda: self.load_image('before'))
-        toolbar.addAction("📂 Open After", lambda: self.load_image('after'))
+        toolbar.addAction("📂 Load Before", self.load_before_folder)
+        toolbar.addAction("📂 Load After", self.load_after_folder)
         toolbar.addSeparator()
-        toolbar.addAction("🔍 Analyze", self.run_analysis)
+        toolbar.addAction("🔍 Analyze All", self.analyze_all_pairs)
         toolbar.addSeparator()
         toolbar.addAction("💾 Export", self.export_dashboard)
+        toolbar.addAction("📊 Export CSV", self.export_csv)
 
     def setup_statusbar(self):
         self.statusbar = QStatusBar()
         self.statusbar.setStyleSheet("background-color: #16213e; color: #00d4ff;")
         self.setStatusBar(self.statusbar)
-        self.statusbar.showMessage("Ready - Load images to begin analysis")
+        self.statusbar.showMessage("Ready - Load folders to begin")
 
         self.progress = QProgressBar()
         self.progress.setMaximumWidth(200)
@@ -964,7 +1100,6 @@ class IQAApplication(QMainWindow):
                 margin-top: 10px;
                 padding-top: 10px;
                 font-weight: bold;
-                color: #00d4ff;
             }
             QGroupBox::title {
                 subcontrol-origin: margin;
@@ -1018,129 +1153,355 @@ class IQAApplication(QMainWindow):
             }
         """)
 
-    def load_image(self, which: str):
-        """Load image from file"""
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, f"Open {which.capitalize()} Image", "",
-            "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)"
+
+    def export_csv(self):
+        """Export tất cả kết quả ra CSV"""
+        if not any(p['analyzed'] for p in self.pairs):
+            QMessageBox.warning(self, "Warning", "No analyzed results to export")
+            return
+        
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Export CSV", "iqa_results.csv",
+            "CSV Files (*.csv)"
         )
+        
+        if not file_path:
+            return
+        
+        try:
+            with open(file_path, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                
+                # Header
+                headers = [
+                    'Index', 'Filename', 'Match_Type',
+                    'Overall_Score', 'SNR_dB', 
+                    'Gaussian_Noise', 'Wavelet_Noise',
+                    'Tenengrad', 'Laplacian_Var', 'Brenner',
+                    'Edge_Density', 'Edge_Strength', 'Edge_Pixels',
+                    'Texture_Contrast', 'Texture_Homogeneity',
+                    'Before_Path', 'After_Path'
+                ]
+                
+                # Thêm industrial metrics headers nếu có
+                writer.writerow(headers)
+                
+                # Data rows
+                for pair in self.pairs:
+                    if not pair['analyzed'] or not pair['results']:
+                        continue
+                    
+                    r = pair['results']
+                    row = [
+                        pair['index'] + 1,
+                        pair['name'],
+                        pair.get('match_type', 'unknown'),
+                        f"{r['overall_score']:.2f}",
+                        f"{r['noise_metrics']['snr_db']:.2f}",
+                        f"{r['noise_metrics']['gaussian_estimate']:.4f}",
+                        f"{r['noise_metrics']['wavelet_estimate']:.4f}",
+                        f"{r['sharpness_metrics']['tenengrad']:.2e}",
+                        f"{r['sharpness_metrics']['laplacian_variance']:.2e}",
+                        f"{r['sharpness_metrics']['brenner_gradient']:.2e}",
+                        f"{r['edge_metrics']['edge_density']:.4f}",
+                        f"{r['edge_metrics']['avg_edge_strength']:.2f}",
+                        r['edge_metrics']['edge_pixels'],
+                        f"{r['texture_metrics']['contrast']:.4f}",
+                        f"{r['texture_metrics']['homogeneity']:.4f}",
+                        pair['before_path'],
+                        pair['after_path']
+                    ]
+                    writer.writerow(row)
+            
+            self.statusbar.showMessage(f"✓ Exported CSV: {file_path}")
+            
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to export CSV:\n{str(e)}")
 
-        if file_path:
-            image = cv2.imread(file_path)
-            if image is not None:
-                if which == 'before':
-                    self.before_image = image
-                    self.before_view.set_image(image)
-                    self.statusbar.showMessage(f"Loaded: {file_path}")
+    def load_before_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select BEFORE Images Folder")
+        if not folder:
+            return
+        
+        self.before_list.clear()
+        self.before_list_widget.clear()
+        
+        extensions = ['.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff']
+        files = [f for f in os.listdir(folder) 
+                 if any(f.lower().endswith(ext) for ext in extensions)]
+        files.sort()
+        
+        for f in files:
+            self.before_list.append(os.path.join(folder, f))
+            self.before_list_widget.addItem(f)
+        
+        self.statusbar.showMessage(f"Loaded {len(self.before_list)} BEFORE images")
+        self.try_match_pairs()
+
+    def load_after_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select AFTER Images Folder")
+        if not folder:
+            return
+        
+        self.after_list.clear()
+        self.after_list_widget.clear()
+        
+        extensions = ['.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff']
+        files = [f for f in os.listdir(folder) 
+                 if any(f.lower().endswith(ext) for ext in extensions)]
+        files.sort()
+        
+        for f in files:
+            self.after_list.append(os.path.join(folder, f))
+            self.after_list_widget.addItem(f)
+        
+        self.statusbar.showMessage(f"Loaded {len(self.after_list)} AFTER images")
+        self.try_match_pairs()
+
+    def _normalize_name(self, filename):
+        remove_patterns = ['before', 'after', 'enhanced', 'degraded', 
+                          'input', 'output', 'original', 'restored',
+                          '_before', '_after', '_enhanced', '_degraded',
+                          '-before', '-after', '-enhanced', '-degraded',
+                          'before_', 'after_', 'enhanced_', 'degraded_',
+                          'before.', 'after.', 'enhanced.', 'degraded.']
+        
+        name = os.path.splitext(filename)[0]
+        name = name.lower()
+        for pattern in remove_patterns:
+            name = name.replace(pattern, '')
+        name = ''.join(c for c in name if c.isalnum())
+        return name
+
+    def _similarity_score(self, s1, s2):
+        if not s1 or not s2:
+            return 0.0
+        
+        m, n = len(s1), len(s2)
+        dp = [[0] * (n+1) for _ in range(m+1)]
+        
+        for i in range(1, m+1):
+            for j in range(1, n+1):
+                if s1[i-1] == s2[j-1]:
+                    dp[i][j] = dp[i-1][j-1] + 1
                 else:
-                    self.after_image = image
-                    self.after_view.set_image(image)
-                    self.statusbar.showMessage(f"Loaded: {file_path}")
-            else:
-                QMessageBox.critical(self, "Error", "Failed to load image")
+                    dp[i][j] = max(dp[i-1][j], dp[i][j-1])
+        
+        lcs = dp[m][n]
+        return 2 * lcs / (m + n)
 
-    def load_test_images(self):
-        """Load synthetic test images for demo"""
-        # Create synthetic PCB-like image
-        img = np.ones((512, 512), dtype=np.uint8) * 40
+    def try_match_pairs(self):
+        self.pairs.clear()
+        self.pairs_list_widget.clear()
 
-        # Add traces
-        for i in range(40, 480, 50):
-            cv2.line(img, (40, i), (472, i), 200, 2)
-            cv2.line(img, (i, 40), (i, 472), 180, 2)
+        after_lookup = {}
+        for path in self.after_list:
+            orig_name = os.path.basename(path)
+            norm_name = self._normalize_name(orig_name)
+            after_lookup[norm_name] = (orig_name, path)
+            digits = ''.join(c for c in norm_name if c.isdigit())
+            if digits:
+                after_lookup[digits] = (orig_name, path)
 
-        # Add components
-        for i in range(80, 480, 100):
-            for j in range(80, 480, 100):
-                cv2.circle(img, (i, j), 12, 220, -1)
+        matched_afters = set()
 
-        self.before_image = cv2.GaussianBlur(img, (5, 5), 0)
-        noise = np.random.normal(0, 20, self.before_image.shape)
-        self.before_image = np.clip(self.before_image + noise, 0, 255).astype(np.uint8)
+        for before_path in self.before_list:
+            before_name = os.path.basename(before_path)
+            before_norm = self._normalize_name(before_name)
+            before_digits = ''.join(c for c in before_norm if c.isdigit())
 
-        # Enhanced version
-        self.after_image = cv2.bilateralFilter(self.before_image, 9, 75, 75)
+            match_found = None
+            match_type = 'none'
 
-        # Convert to BGR for display
-        self.before_image = cv2.cvtColor(self.before_image, cv2.COLOR_GRAY2BGR)
-        self.after_image = cv2.cvtColor(self.after_image, cv2.COLOR_GRAY2BGR)
+            if before_norm in after_lookup and after_lookup[before_norm][1] not in matched_afters:
+                match_found = after_lookup[before_norm]
+                match_type = 'exact'
+            elif before_digits and before_digits in after_lookup:
+                match_found = after_lookup[before_digits]
+                match_type = 'digits'
 
-        self.before_view.set_image(self.before_image)
-        self.after_view.set_image(self.after_image)
-        self.statusbar.showMessage("Demo images loaded - Press F5 to analyze")
+            if not match_found:
+                best_score = 0
+                best_match = None
+                for after_norm, (after_orig, after_path) in after_lookup.items():
+                    if after_path in matched_afters:
+                        continue
+                    score = self._similarity_score(before_norm, after_norm)
+                    if score > 0.6 and score > best_score:
+                        best_score = score
+                        best_match = (after_orig, after_path)
+                if best_match:
+                    match_found = best_match
+                    match_type = 'fuzzy'
+
+            if match_found:
+                after_name, after_path = match_found
+                matched_afters.add(after_path)
+
+                self.pairs.append({
+                    'index': len(self.pairs),
+                    'name': before_name,
+                    'before_path': before_path,
+                    'after_path': after_path,
+                    'before_img': None,
+                    'after_img': None,
+                    'results': None,
+                    'analyzed': False,
+                    'match_type': match_type
+                })
+
+                icon = '✅' if match_type == 'exact' else '🔢' if match_type == 'digits' else '🔍'
+                item = QListWidgetItem(f"{icon} {before_name} ↔ {after_name}")
+                item.setData(Qt.ItemDataRole.UserRole, len(self.pairs)-1)
+                
+                if match_type == 'fuzzy':
+                    item.setBackground(QColor('#333300'))
+                    item.setToolTip("Fuzzy match - verify manually")
+                
+                self.pairs_list_widget.addItem(item)
+
+        unmatched = len(self.before_list) - len(self.pairs)
+        msg = f"Matched {len(self.pairs)} pairs"
+        if unmatched > 0:
+            msg += f" ({unmatched} unmatched)"
+        self.statusbar.showMessage(msg)
+
+    def analyze_all_pairs(self):
+        if not self.pairs:
+            QMessageBox.warning(self, "Warning", "No pairs to analyze")
+            return
+        
+        self.progress.setVisible(True)
+        self.current_pair_idx = 0
+        self.analyze_next_pair()
+
+    def analyze_next_pair(self):
+        if self.current_pair_idx >= len(self.pairs):
+            self.progress.setVisible(False)
+            self.statusbar.showMessage("All pairs analyzed!")
+            return
+        
+        pair = self.pairs[self.current_pair_idx]
+        self.statusbar.showMessage(f"Analyzing {pair['name']} ({self.current_pair_idx+1}/{len(self.pairs)})...")
+        self.progress.setValue(int((self.current_pair_idx / len(self.pairs)) * 100))
+        
+        before_img = cv2.imread(pair['before_path'])
+        after_img = cv2.imread(pair['after_path'])
+        
+        if before_img is None or after_img is None:
+            self.current_pair_idx += 1
+            self.analyze_next_pair()
+            return
+        
+        pair['before_img'] = before_img
+        pair['after_img'] = after_img
+        
+        self.analysis_thread = AnalysisThread(after_img, self.current_image_type)
+        self.analysis_thread.finished.connect(lambda r, p=pair: self.on_pair_analyzed(r, p))
+        self.analysis_thread.start()
+
+    def on_pair_analyzed(self, results, pair):
+        pair['results'] = results
+        pair['analyzed'] = True
+        
+        idx = pair['index']
+        item = self.pairs_list_widget.item(idx)
+        score = results['overall_score']
+        
+        icon = '✅' if pair['match_type'] == 'exact' else '🔢' if pair['match_type'] == 'digits' else '🔍'
+        item.setText(f"{icon} {pair['name']} | Score: {score:.1f}")
+        
+        if score >= 80:
+            item.setForeground(QColor('#00ff88'))
+        elif score >= 60:
+            item.setForeground(QColor('#88ff00'))
+        else:
+            item.setForeground(QColor('#ffaa00'))
+        
+        self.current_pair_idx += 1
+        self.analyze_next_pair()
+
+    def on_pair_selected(self, item):
+        pair_idx = item.data(Qt.ItemDataRole.UserRole)
+        if pair_idx is None or pair_idx >= len(self.pairs):
+            return
+        
+        # Lưu index hiện tại
+        self.current_pair_idx = pair_idx
+        pair = self.pairs[pair_idx]
+        
+        # Cập nhật navigation label (ví dụ: "5/23")
+        self.nav_label.setText(f"{pair_idx + 1}/{len(self.pairs)}")
+        
+        # Enable navigation buttons nếu có nhiều hơn 1 pair
+        has_multiple = len(self.pairs) > 1
+        self.prev_btn.setEnabled(has_multiple)
+        self.next_btn.setEnabled(has_multiple)
+        
+        # Hiển thị ảnh Before
+        if pair['before_img'] is not None:
+            self.before_view.set_image(pair['before_img'])
+        else:
+            img = cv2.imread(pair['before_path'])
+            if img is not None:
+                pair['before_img'] = img
+                self.before_view.set_image(img)
+        
+        # Hiển thị ảnh After
+        if pair['after_img'] is not None:
+            self.after_view.set_image(pair['after_img'])
+        else:
+            img = cv2.imread(pair['after_path'])
+            if img is not None:
+                pair['after_img'] = img
+                self.after_view.set_image(img)
+        
+        # Hiển thị kết quả nếu đã analyze
+        if pair['analyzed'] and pair['results']:
+            self.metrics_panel.update_metrics(pair['results'])
+            self.dashboard.update_dashboard(after_results=pair['results'])
+            
+            match_warn = ""
+            if pair.get('match_type') == 'fuzzy':
+                match_warn = " | ⚠️ Fuzzy match"
+            
+            self.statusbar.showMessage(
+                f"[{pair_idx + 1}/{len(self.pairs)}] {pair['name']} | "
+                f"Score: {pair['results']['overall_score']:.1f}{match_warn}"
+            )
+        else:
+            self.statusbar.showMessage(
+                f"[{pair_idx + 1}/{len(self.pairs)}] {pair['name']} - Not analyzed yet"
+            )
 
     def on_type_changed(self, text):
         type_map = {'Generic': 'generic', 'PCB X-Ray': 'pcb', 'Cylinder Battery': 'battery'}
         self.current_image_type = type_map.get(text, 'generic')
 
-    def run_analysis(self):
-        """Run analysis on loaded images"""
-        if self.after_image is None:
-            QMessageBox.warning(self, "Warning", "Please load at least the 'After' image")
-            return
-
-        self.progress.setVisible(True)
-        self.progress.setValue(0)
-        self.statusbar.showMessage("Analyzing...")
-
-        # Analyze after image
-        self.analysis_thread = AnalysisThread(self.after_image, self.current_image_type)
-        self.analysis_thread.progress.connect(self.progress.setValue)
-        self.analysis_thread.finished.connect(self.on_after_analysis_complete)
-        self.analysis_thread.start()
-
-    def on_after_analysis_complete(self, results):
-        self.after_results = results
-        self.metrics_panel.update_metrics(results)
-        self.statusbar.showMessage("Analysis complete")
-        self.progress.setVisible(False)
-
-        # If we have before image, analyze it too
-        if self.before_image is not None:
-            self.statusbar.showMessage("Analyzing 'Before' image...")
-            self.before_thread = AnalysisThread(self.before_image, self.current_image_type)
-            self.before_thread.finished.connect(self.on_before_analysis_complete)
-            self.before_thread.start()
-        else:
-            self.dashboard.update_dashboard(after_results=results)
-
-    def on_before_analysis_complete(self, results):
-        self.before_results = results
-        self.dashboard.update_dashboard(self.before_results, self.after_results)
-        self.statusbar.showMessage("Comparison analysis complete")
-
     def export_dashboard(self):
-        """Export dashboard as image or report"""
-        if self.after_results is None:
+        if not self.pairs or not any(p['analyzed'] for p in self.pairs):
             QMessageBox.warning(self, "Warning", "No analysis results to export")
             return
 
         file_path, _ = QFileDialog.getSaveFileName(
-            self, "Export Dashboard", "iqa_report.png",
-            "PNG Image (*.png);;PDF Document (*.pdf);;JSON Report (*.json)"
+            self, "Export Report", "iqa_report.json",
+            "JSON Report (*.json);;PNG Image (*.png);;PDF Document (*.pdf)"
         )
 
         if file_path:
             if file_path.endswith('.json'):
                 report = {
-                    'before': self.before_results,
-                    'after': self.after_results,
-                    'export_time': datetime.now().isoformat()
+                    'pairs': [p for p in self.pairs if p['analyzed']],
+                    'export_time': datetime.now().isoformat(),
+                    'image_type': self.current_image_type
                 }
                 with open(file_path, 'w') as f:
-                    json.dump(report, f, indent=2)
+                    json.dump(report, f, indent=2, default=str)
             else:
                 self.dashboard.figure.savefig(file_path, dpi=300, bbox_inches='tight',
                                              facecolor='#1a1a2e')
             self.statusbar.showMessage(f"Exported to: {file_path}")
 
-    def batch_process(self):
-        """Batch processing dialog"""
-        QMessageBox.information(self, "Batch Processing", 
-                               "Batch processing feature would open a dialog to process multiple images.\n"
-                               "This would generate a CSV report with all metrics.")
-
-    # Zoom synchronization
     def on_before_zoom_changed(self, zoom):
         if self._is_updating_zoom:
             return
@@ -1190,7 +1551,6 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle('Fusion')
 
-    # Set application font
     font = QFont("Segoe UI", 9)
     app.setFont(font)
 
